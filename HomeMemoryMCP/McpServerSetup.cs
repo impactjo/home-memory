@@ -44,6 +44,7 @@ public static class McpServerSetup
                     // runs and the caller only sees "An error occurred invoking '<tool>'.".
                     var argumentError = ValidateArguments(context.Services, context.Params);
                     if (argumentError != null) return argumentError;
+                    DropNullArguments(context.Params);
 
                     var result = await next(context, cancellationToken);
 
@@ -113,7 +114,26 @@ public static class McpServerSetup
     private static bool HasValue(IDictionary<string, JsonElement>? arguments, string name) =>
         arguments != null
         && arguments.TryGetValue(name, out var value)
-        && value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined);
+        && !IsNull(value);
+
+    /// <summary>
+    /// Removes arguments sent as JSON null, so the tool binds its declared default exactly
+    /// as if the argument had been omitted. Without this, null overrides defaults such as
+    /// "" or 20 and fails inside the binder or the tool. Stored values are cleared with
+    /// 'CLEAR', never with null. Runs after <see cref="ValidateArguments"/>, which already
+    /// reports a required argument sent as null as missing.
+    /// </summary>
+    private static void DropNullArguments(CallToolRequestParams? request)
+    {
+        if (request?.Arguments is not { Count: > 0 } arguments) return;
+        if (!arguments.Values.Any(IsNull)) return;
+        request.Arguments = arguments
+            .Where(argument => !IsNull(argument.Value))
+            .ToDictionary(argument => argument.Key, argument => argument.Value, StringComparer.Ordinal);
+    }
+
+    private static bool IsNull(JsonElement value) =>
+        value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined;
 
     private static string UnknownArgumentMessage(
         string toolName,
