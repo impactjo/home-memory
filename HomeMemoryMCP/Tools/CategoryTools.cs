@@ -36,6 +36,50 @@ public static class CategoryTools
     }
 
     /// <summary>
+    /// Length of the longest category path after renaming or moving <paramref name="oid"/>:
+    /// its own new path plus the unchanged suffix of its deepest descendant. Uses the path
+    /// segment rule of <see cref="SqlQueries.CatCteBody"/> (trimmed short name, else name).
+    /// </summary>
+    private static int LongestPathAfterChange(
+        List<Row> allCats,
+        string oid,
+        string currentPath,
+        string? newParentOid,
+        string newName,
+        string? newShortName)
+    {
+        var segment = string.IsNullOrWhiteSpace(newShortName) ? newName : newShortName.Trim();
+        var newPathLength = segment.Length;
+        if (newParentOid != null)
+        {
+            var parentKey = FirebirdDb.OidKey(newParentOid);
+            var parentPath = allCats
+                .First(r => FirebirdDb.OidKey(r["Oid"]).Equals(parentKey, StringComparison.OrdinalIgnoreCase))
+                .Str("CAT_FULLNAME");
+            newPathLength += parentPath.Length + 1;
+        }
+
+        var childrenByParent = allCats.ToLookup(
+            r => FirebirdDb.OidKey(r["ParentCategory"]),
+            StringComparer.OrdinalIgnoreCase);
+        var deepestSuffix = 0;
+        var pending = new Stack<string>([FirebirdDb.OidKey(oid)]);
+        while (pending.Count > 0)
+        {
+            foreach (var child in childrenByParent[pending.Pop()])
+            {
+                deepestSuffix = Math.Max(deepestSuffix, child.Str("CAT_FULLNAME").Length - currentPath.Length);
+                pending.Push(FirebirdDb.OidKey(child["Oid"]));
+            }
+        }
+        return newPathLength + deepestSuffix;
+    }
+
+    private static string CategoryPathLengthError(string subject, int length) =>
+        $"Error: {subject} exceeds maximum length of {SqlQueries.CategoryPathMaxLength} characters (got {length}). " +
+        "Use a shorter name or short_name, or a less deeply nested parent.";
+
+    /// <summary>
     /// Rolls up the direct per-category counts from <see cref="LoadCatTree"/> over each category's
     /// subtree (self + descendant categories), keyed by <see cref="FirebirdDb.OidKey"/>. Because every
     /// item has exactly one category, a subtree sum involves no double counting. These totals match
@@ -607,6 +651,18 @@ public static class CategoryTools
             if (FirebirdDb.CountResult(segRows) > 0)
                 return $"Error: another category with path segment '{effectiveSegment}' already exists under the same parent (would create a duplicate category path).";
 
+            // A rename, short-name change, or move changes the path of every descendant too.
+            var changesPath = new_name != null || new_short_name != null || clearParent
+                || new_parent != null || !string.IsNullOrWhiteSpace(new_parent_oid);
+            if (changesPath)
+            {
+                var longestPath = LongestPathAfterChange(
+                    allCats, oid, canonicalCategory, effectiveParentOid, effectiveName, effectiveSN);
+                if (longestPath > SqlQueries.CategoryPathMaxLength)
+                    return CategoryPathLengthError(
+                        "the longest resulting category path (this category or a subcategory)", longestPath);
+            }
+
             var overwriteAdvisories = QueryHelpers.CollectOverwriteAdvisories(
                 conn, oid, description, note, purpose, user_manual);
 
@@ -747,6 +803,8 @@ public static class CategoryTools
             var newFullName = parentFullName != null ? $"{parentFullName}/{segment}" : segment;
             if (byFullName.ContainsKey(newFullName))
                 return $"Error: a category with full name '{newFullName}' already exists.";
+            if (newFullName.Length > SqlQueries.CategoryPathMaxLength)
+                return CategoryPathLengthError("the resulting category path", newFullName.Length);
 
             // Check name uniqueness within the parent category.
             var nameCheckSql = parentOid != null

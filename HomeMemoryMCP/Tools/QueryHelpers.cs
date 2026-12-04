@@ -354,6 +354,8 @@ internal static class QueryHelpers
     {
         if (string.IsNullOrWhiteSpace(category)) return (null, null);
         var normalized = NormalizePath(category);
+        // No stored path or name is longer; a longer parameter would fail as truncation.
+        if (normalized.Length > SqlQueries.CategoryPathMaxLength) return (null, null);
 
         if (normalized.Contains('/'))
         {
@@ -365,11 +367,14 @@ internal static class QueryHelpers
             return pathRows.Count > 0 ? (pathRows[0].Str("Oid"), null) : (null, null);
         }
 
-        // No slash → resolve by Name or ShortName; use CTE to get full paths for ambiguity report
+        // No slash → resolve by Name or ShortName; use CTE to get full paths for ambiguity report.
+        // The explicit parameter type matters: Firebird would otherwise type the second
+        // parameter like ShortName (50 characters) and reject any longer valid name.
         var rows = FirebirdDb.ExecuteQuery(conn, $"""
             {SqlQueries.CatCte}
             SELECT "Oid", CAT_FULLNAME FROM CAT_TREE
-            WHERE UPPER("Name") = UPPER(?) OR UPPER("ShortName") = UPPER(?)
+            WHERE UPPER("Name") = UPPER(CAST(? AS VARCHAR({SqlQueries.CategoryPathMaxLength})))
+               OR UPPER("ShortName") = UPPER(CAST(? AS VARCHAR({SqlQueries.CategoryPathMaxLength})))
             """, normalized, normalized);
 
         if (rows.Count == 0) return (null, null);

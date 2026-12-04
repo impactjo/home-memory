@@ -48,19 +48,26 @@ public static class SqlQueries
 
     public const string EtreeCte = $"WITH RECURSIVE ETREE AS ({EtreeCteBody})";
 
+    /// <summary>
+    /// Width of CAT_FULLNAME in <see cref="CatCteBody"/>. A longer path makes the CTE fail
+    /// for every query over the category tree, so category writes must stay within it.
+    /// Keep in sync with the VARCHAR length below.
+    /// </summary>
+    internal const int CategoryPathMaxLength = 2000;
+
     /// <summary>CTE body without the WITH RECURSIVE wrapper — for composing multiple CTEs.</summary>
     public const string CatCteBody = """
 
             SELECT
                 cat."Oid", cat."Name", cat."ShortName", cat."IsAreaCategory", cat."ParentCategory",
-                CAST(COALESCE(NULLIF(TRIM(cat."ShortName"), ''), cat."Name") AS VARCHAR(500)) AS CAT_FULLNAME,
+                CAST(COALESCE(NULLIF(TRIM(cat."ShortName"), ''), cat."Name") AS VARCHAR(2000)) AS CAT_FULLNAME,
                 0 AS CAT_DEPTH
             FROM "Category" cat
             WHERE cat."ParentCategory" IS NULL
             UNION ALL
             SELECT
                 cat."Oid", cat."Name", cat."ShortName", cat."IsAreaCategory", cat."ParentCategory",
-                CAST(parent.CAT_FULLNAME || '/' || COALESCE(NULLIF(TRIM(cat."ShortName"), ''), cat."Name") AS VARCHAR(500)) AS CAT_FULLNAME,
+                CAST(parent.CAT_FULLNAME || '/' || COALESCE(NULLIF(TRIM(cat."ShortName"), ''), cat."Name") AS VARCHAR(2000)) AS CAT_FULLNAME,
                 parent.CAT_DEPTH + 1
             FROM "Category" cat
             JOIN CAT_TREE parent ON cat."ParentCategory" = parent."Oid"
