@@ -190,14 +190,15 @@ public static class StatusTools
                 var sql = """
                     UPDATE "Status"
                     SET "OptimisticLockField" = COALESCE("OptimisticLockField", 0) + 1,
-                        "Name"               = ?,
+                        "Name"               = COALESCE(?, "Name"),
                         "StatusType"         = ?,
                         "Note"               = ?
                     WHERE "Oid" = ?
                     """;
+                // A stored name is only rewritten by a rename, so other changes keep it verbatim.
                 var args = new List<object?>
                 {
-                    effectiveName,
+                    (object?)new_name ?? DBNull.Value,
                     effectiveST,
                     (object?)effectiveNote ?? DBNull.Value,
                     oid
@@ -393,21 +394,7 @@ public static class StatusTools
         if (name == null && oid == null)
             return (null, "Error: provide 'name' or 'oid'.");
 
-        Row? nameRow = null;
-        if (name != null)
-        {
-            var nameRows = FirebirdDb.ExecuteQuery(conn, """
-                SELECT "Oid", "Name", "StatusType", "Note", "OptimisticLockField"
-                FROM "Status" WHERE UPPER("Name") = UPPER(?)
-                """, name);
-            if (nameRows.Count == 0)
-                return (null, $"Error: status '{name}' not found. Call list_statuses to see available statuses.");
-            if (nameRows.Count > 1)
-                return (null, $"Error: multiple statuses named '{name}' found. Correct the duplicate status data first.");
-            nameRow = nameRows[0];
-        }
-
-        Row? oidRow = null;
+        // The OID is resolved first; a name given with it only confirms it.
         if (oid != null)
         {
             if (!Guid.TryParse(oid, out var parsedOid))
@@ -418,15 +405,21 @@ public static class StatusTools
                 """, parsedOid.ToString("D"));
             if (oidRows.Count == 0)
                 return (null, $"Error: status OID '{parsedOid:D}' not found.");
-            oidRow = oidRows[0];
+            if (name != null && !string.Equals(oidRows[0].Str("Name"), name, StringComparison.OrdinalIgnoreCase))
+                return (null, "Error: 'name' and 'oid' identify different statuses.");
+            return (oidRows[0], null);
         }
 
-        if (nameRow != null && oidRow != null
-            && !FirebirdDb.OidKey(nameRow["Oid"]).Equals(
-                FirebirdDb.OidKey(oidRow["Oid"]), StringComparison.OrdinalIgnoreCase))
-            return (null, "Error: 'name' and 'oid' identify different statuses.");
-
-        return (oidRow ?? nameRow, null);
+        var nameRows = FirebirdDb.ExecuteQuery(conn, """
+            SELECT "Oid", "Name", "StatusType", "Note", "OptimisticLockField"
+            FROM "Status" WHERE UPPER("Name") = UPPER(?)
+            """, name);
+        if (nameRows.Count == 0)
+            return (null, $"Error: status '{name}' not found. Call list_statuses to see available statuses.");
+        if (nameRows.Count > 1)
+            return (null, $"Error: status '{name}' is ambiguous ({nameRows.Count} matches, OIDs: " +
+                          $"{string.Join(", ", nameRows.Select(r => r.Str("Oid")))}). Pass 'oid' to select one.");
+        return (nameRows[0], null);
     }
 
     private static bool TouchStatus(

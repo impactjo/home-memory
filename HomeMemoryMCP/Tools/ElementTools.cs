@@ -225,7 +225,8 @@ public static class ElementTools
         [Description("Short temporary to-do during planning/construction (optional). For permanent technical info use description instead. Only fill with information the user explicitly provided.")] string? note = null,
         [Description("Permanent technical information for professionals (default for longer-lived info): installation specifics, maintenance history, test results, brand, model, dimensions, purchase info — anything not already covered by other fields (optional). Only fill with information the user explicitly provided — do not generate or infer. Write distinct topics as separate paragraphs rather than one dense block of text.")] string? description = null,
         [Description("User-facing information: operating instructions, feature overview, maintenance schedule (what/when/how), troubleshooting tips (optional). Only fill with information the user explicitly provided. Write distinct topics as separate paragraphs rather than one dense block of text.")] string? user_manual = null,
-        [Description("Fine-grained location within the parent, such as 'under sink' or '136 cm from left' (optional). Use this instead of putting precise positional details into the name. Only fill with information the user explicitly provided.")] string? position = null)
+        [Description("Fine-grained location within the parent, such as 'under sink' or '136 cm from left' (optional). Use this instead of putting precise positional details into the name. Only fill with information the user explicitly provided.")] string? position = null,
+        [Description("Stable OID of the status from list_statuses (optional). Use it when a status name matches several statuses; a status name given as well must match it. Not combinable with status='CLEAR'.")] string? status_oid = null)
     {
         name = Validate.NormalizeSingleline(name)?.Trim() ?? "";
         if (string.IsNullOrEmpty(name))
@@ -263,10 +264,12 @@ public static class ElementTools
             Row? parentRow = null;
             if (!string.IsNullOrWhiteSpace(parent))
             {
-                if (!QueryHelpers.TryResolveElementRow(byFullName, parent, out parentRow, out var canonicalParent))
-                    return $"Error: parent element '{parent}' not found.";
+                (parentRow, var parentError) = QueryHelpers.ResolveElementPath(byFullName, parent, "parent element",
+                    "Create the element without a parent and move it there with move_element and new_parent_oid.");
+                if (parentError != null) return parentError;
+                if (parentRow == null) return $"Error: parent element '{parent}' not found.";
                 parentOid      = parentRow.Str("Oid");
-                parentFullName = canonicalParent;
+                parentFullName = parentRow.Str("FULLNAME");
             }
 
             category = category?.Trim() ?? "";
@@ -290,13 +293,9 @@ public static class ElementTools
             var siblingError = QueryHelpers.CheckSiblingUniqueness(conn, name, short_name, parentOid);
             if (siblingError != null) return siblingError;
 
-            string? statusOid = null;
-            if (!string.IsNullOrWhiteSpace(status))
-            {
-                statusOid = QueryHelpers.ResolveStatusOid(conn, status);
-                if (statusOid == null)
-                    return $"Error: status '{status}' not found. Call list_statuses for available statuses.";
-            }
+            var (statusOid, statusError) = QueryHelpers.ResolveStatusReference(
+                conn, string.IsNullOrWhiteSpace(status) ? null : status, status_oid);
+            if (statusError != null) return statusError;
 
             var parentStatusAdvisory = QueryHelpers.ElementParentStatusAdvisory(conn, statusOid, parentOid);
 
@@ -376,16 +375,18 @@ public static class ElementTools
         [Description("User-facing information: operating instructions, feature overview, maintenance schedule (what/when/how), troubleshooting tips ('CLEAR' to remove). Write distinct topics as separate paragraphs rather than one dense block of text.")] string? user_manual = null,
         [Description("Fine-grained location within the parent, such as 'under sink' or '136 cm from left' ('CLEAR' to remove). Use this instead of putting precise positional details into the name. Only fill with information the user explicitly provided.")] string? position = null,
         [Description("Stable element OID. Optional when fullname is provided. When both are supplied, they must identify the same element.")] string? oid = null,
-        [Description("Version returned by get_element_details. When supplied, the update fails if the element changed meanwhile.")] int? expected_version = null)
+        [Description("Version returned by get_element_details. When supplied, the update fails if the element changed meanwhile.")] int? expected_version = null,
+        [Description("Stable OID of the status from list_statuses (optional). Use it when a status name matches several statuses; a status name given as well must match it. Not combinable with status='CLEAR'.")] string? status_oid = null)
     {
         fullname = fullname?.Trim() ?? "";
         var versionError = QueryHelpers.ValidateExpectedVersion(expected_version);
         if (versionError != null) return versionError;
 
         if (name == null && short_name == null && category == null && status == null
+            && string.IsNullOrWhiteSpace(status_oid)
             && purpose == null && note == null && description == null
             && user_manual == null && position == null)
-            return "Error: provide at least one of name, short_name, category, status, purpose, note, description, user_manual, position.";
+            return "Error: provide at least one of name, short_name, category, status, status_oid, purpose, note, description, user_manual, position.";
 
         short_name  = Validate.NormalizeClear(short_name);
         status      = Validate.NormalizeClear(status);
@@ -457,8 +458,8 @@ public static class ElementTools
                 var newFullName       = parentPrefix + segment;
 
                 if (!string.Equals(newFullName, fullname, StringComparison.OrdinalIgnoreCase)
-                    && byFullName.TryGetValue(newFullName, out var conflictingRow)
-                    && !string.Equals(conflictingRow.Str("Oid"), targetOid, StringComparison.OrdinalIgnoreCase))
+                    && byFullName.Matches(newFullName).Any(r =>
+                        !string.Equals(r.Str("Oid"), targetOid, StringComparison.OrdinalIgnoreCase)))
                     return $"Error: full name '{newFullName}' is already taken.";
 
                 var parentOidRaw = cur.GetValueOrDefault("PartOfElement");
@@ -499,16 +500,12 @@ public static class ElementTools
             }
 
             string? statusOid = null;
-            bool updateStatus = false;
-            if (status != null)
+            bool updateStatus = status != null || !string.IsNullOrWhiteSpace(status_oid);
+            if (updateStatus && (status != "CLEAR" || !string.IsNullOrWhiteSpace(status_oid)))
             {
-                updateStatus = true;
-                if (status != "CLEAR")
-                {
-                    statusOid = QueryHelpers.ResolveStatusOid(conn, status.Trim());
-                    if (statusOid == null)
-                        return $"Error: status '{status}' not found. Call list_statuses for available statuses.";
-                }
+                var (resolvedStatusOid, statusError) = QueryHelpers.ResolveStatusReference(conn, status, status_oid);
+                if (statusError != null) return statusError;
+                statusOid = resolvedStatusOid;
             }
 
             var relationshipRows = FirebirdDb.ExecuteQuery(conn, """
@@ -698,7 +695,8 @@ public static class ElementTools
             if (!string.IsNullOrEmpty(new_parent) || !string.IsNullOrWhiteSpace(new_parent_oid))
             {
                 var parentResolution = QueryHelpers.ResolveElementSelector(
-                    byOid, byFullName, new_parent, new_parent_oid);
+                    byOid, byFullName, new_parent, new_parent_oid,
+                    pathParameter: "new_parent", oidParameter: "new_parent_oid");
                 if (parentResolution.error != null)
                     return parentResolution.error;
                 var parentRow = parentResolution.row!;
@@ -708,9 +706,9 @@ public static class ElementTools
                 newParentFullName = parentResolution.canonicalFullName;
                 newParentRow      = parentRow;
 
-                var elementPrefix = fullname.TrimEnd('/') + "/";
-                if (new_parent.StartsWith(elementPrefix, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(new_parent, fullname, StringComparison.OrdinalIgnoreCase))
+                // Checked over parent OIDs, not path text: a stored trailing space or a second
+                // element with the same path would otherwise hide a cycle or report a false one.
+                if (QueryHelpers.IsSelfOrAncestor(byOid, targetOid, parentRow))
                     return $"Error: cannot move '{fullname}' into itself or one of its descendants.";
             }
 

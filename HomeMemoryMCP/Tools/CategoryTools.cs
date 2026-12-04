@@ -17,6 +17,8 @@ public static class CategoryTools
             SELECT ct."Oid", ct.CAT_FULLNAME, ct."Name", ct."ShortName",
                    ct.CAT_DEPTH, ct."IsAreaCategory", ct."ParentCategory",
                    CHAR_LENGTH(ct.CAT_FULLNAME) AS PATH_LEN,
+                   CHAR_LENGTH(ct."Name") AS NAME_LEN,
+                   CHAR_LENGTH(NULLIF(TRIM(ct."ShortName"), '')) AS SHORT_LEN,
                    COUNT(e."Oid")    AS ELEM_COUNT,
                    COUNT(conn."Oid") AS CONN_COUNT,
                    COUNT(pt."Oid")   AS PT_COUNT,
@@ -38,8 +40,9 @@ public static class CategoryTools
 
     /// <summary>
     /// Length of the longest category path after renaming or moving <paramref name="oid"/>:
-    /// its own new path plus the unchanged suffix of its deepest descendant. The new segment
-    /// follows the rule of <see cref="SqlQueries.CatCteBody"/> (trimmed short name, else name).
+    /// its own new path plus the unchanged suffix of its deepest descendant.
+    /// <paramref name="segmentLength"/> is the length of its new path segment, which follows
+    /// the rule of <see cref="SqlQueries.CatCteBody"/> (trimmed short name, else name).
     /// Stored paths are measured by their PATH_LEN column, not by the path text, because
     /// reading drops trailing spaces that the tree query keeps.
     /// </summary>
@@ -47,11 +50,9 @@ public static class CategoryTools
         List<Row> allCats,
         string oid,
         string? newParentOid,
-        string newName,
-        string? newShortName)
+        int segmentLength)
     {
-        var segment = string.IsNullOrWhiteSpace(newShortName) ? newName : newShortName.Trim();
-        var newPathLength = segment.Length;
+        var newPathLength = segmentLength;
         if (newParentOid != null)
             newPathLength += StoredPathLength(allCats, newParentOid) + 1;
         var currentPathLength = StoredPathLength(allCats, oid);
@@ -70,6 +71,22 @@ public static class CategoryTools
             }
         }
         return newPathLength + deepestSuffix;
+    }
+
+    /// <summary>True when <paramref name="ancestorOid"/> is on the parent chain of <paramref name="category"/>.</summary>
+    private static bool IsAncestor(List<Row> allCats, string ancestorOid, Row category)
+    {
+        var byOid = allCats.ToDictionary(r => FirebirdDb.OidKey(r["Oid"]), StringComparer.OrdinalIgnoreCase);
+        var ancestorKey = FirebirdDb.OidKey(ancestorOid);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var parentKey = FirebirdDb.OidKey(category["ParentCategory"]);
+             parentKey.Length > 0 && seen.Add(parentKey) && byOid.TryGetValue(parentKey, out var parent);
+             parentKey = FirebirdDb.OidKey(parent["ParentCategory"]))
+        {
+            if (parentKey.Equals(ancestorKey, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static int StoredPathLength(List<Row> allCats, string oid)
@@ -603,11 +620,11 @@ public static class CategoryTools
                     FirebirdDb.OidKey(parentSelection.Oid), StringComparison.OrdinalIgnoreCase));
                 new_parent = parentSelection.CanonicalFullName;
 
-                // Circular reference check: new parent must not be self or a descendant of self
-                var newParentFullName = newParentRow.Str("CAT_FULLNAME");
-                if (string.Equals(newParentFullName, category, StringComparison.OrdinalIgnoreCase))
+                // Circular reference check by ancestry, so a second category with the same
+                // path cannot be mistaken for this one.
+                if (FirebirdDb.OidKey(newParentRow["Oid"]).Equals(FirebirdDb.OidKey(oid), StringComparison.OrdinalIgnoreCase))
                     return "Error: a category cannot be its own parent.";
-                if (newParentFullName.StartsWith(category + "/", StringComparison.OrdinalIgnoreCase))
+                if (IsAncestor(allCats, oid, newParentRow))
                     return "Error: circular reference – the new parent is a descendant of this category.";
 
                 effectiveParentOid = newParentRow.Str("Oid");
@@ -617,19 +634,31 @@ public static class CategoryTools
                 effectiveParentOid = currentParentOid;
             }
 
+            // Uniqueness is checked only for values this update changes, so an existing
+            // duplicate does not block unrelated edits. A move changes the siblings, so every
+            // check applies in the target branch.
+            var nameChanges    = new_name != null;
+            var shortChanges   = new_short_name != null;
+            var parentChanges  = !FirebirdDb.OidKey(effectiveParentOid).Equals(
+                FirebirdDb.OidKey(currentParentOid), StringComparison.OrdinalIgnoreCase);
+            var segmentChanges = parentChanges || shortChanges || (nameChanges && string.IsNullOrEmpty(effectiveSN));
+
             // Check Name + effectiveParent uniqueness (excluding self)
-            var nameCheckSql = effectiveParentOid != null
-                ? """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER("Name") = UPPER(?) AND "ParentCategory" = ? AND "Oid" <> ?"""
-                : """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER("Name") = UPPER(?) AND "ParentCategory" IS NULL AND "Oid" <> ?""";
-            var nameArgs = effectiveParentOid != null
-                ? new object?[] { effectiveName, effectiveParentOid, oid }
-                : new object?[] { effectiveName, oid };
-            var nameRows = FirebirdDb.ExecuteQuery(conn, nameCheckSql, nameArgs);
-            if (FirebirdDb.CountResult(nameRows) > 0)
-                return $"Error: a category named '{effectiveName}' already exists under the same parent.";
+            if (nameChanges || parentChanges)
+            {
+                var nameCheckSql = effectiveParentOid != null
+                    ? """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER("Name") = UPPER(?) AND "ParentCategory" = ? AND "Oid" <> ?"""
+                    : """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER("Name") = UPPER(?) AND "ParentCategory" IS NULL AND "Oid" <> ?""";
+                var nameArgs = effectiveParentOid != null
+                    ? new object?[] { effectiveName, effectiveParentOid, oid }
+                    : new object?[] { effectiveName, oid };
+                var nameRows = FirebirdDb.ExecuteQuery(conn, nameCheckSql, nameArgs);
+                if (FirebirdDb.CountResult(nameRows) > 0)
+                    return $"Error: a category named '{effectiveName}' already exists under the same parent.";
+            }
 
             // Check ShortName + effectiveParent uniqueness (if non-null, excluding self)
-            if (!string.IsNullOrEmpty(effectiveSN))
+            if ((shortChanges || parentChanges) && !string.IsNullOrEmpty(effectiveSN))
             {
                 var snCheckSql = effectiveParentOid != null
                     ? """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER("ShortName") = UPPER(?) AND "ParentCategory" = ? AND "Oid" <> ?"""
@@ -646,25 +675,29 @@ public static class CategoryTools
             // CAT_FULLNAME uses COALESCE(NULLIF(TRIM(ShortName),''), Name) as the path segment.
             // The Name and ShortName checks above are field-isolated; this catches the cross-field case.
             var effectiveSegment = string.IsNullOrEmpty(effectiveSN) ? effectiveName : effectiveSN;
-            var segCheckSql = effectiveParentOid != null
-                ? """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER(COALESCE(NULLIF(TRIM("ShortName"),''), "Name")) = UPPER(?) AND "ParentCategory" = ? AND "Oid" <> ?"""
-                : """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER(COALESCE(NULLIF(TRIM("ShortName"),''), "Name")) = UPPER(?) AND "ParentCategory" IS NULL AND "Oid" <> ?""";
-            var segArgs = effectiveParentOid != null
-                ? new object?[] { effectiveSegment, effectiveParentOid, oid }
-                : new object?[] { effectiveSegment, oid };
-            var segRows = FirebirdDb.ExecuteQuery(conn, segCheckSql, segArgs);
-            if (FirebirdDb.CountResult(segRows) > 0)
-                return $"Error: another category with path segment '{effectiveSegment}' already exists under the same parent (would create a duplicate category path).";
+            if (segmentChanges)
+            {
+                var segCheckSql = effectiveParentOid != null
+                    ? """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER(COALESCE(NULLIF(TRIM("ShortName"),''), "Name")) = UPPER(?) AND "ParentCategory" = ? AND "Oid" <> ?"""
+                    : """SELECT COUNT(*) AS CNT FROM "Category" WHERE UPPER(COALESCE(NULLIF(TRIM("ShortName"),''), "Name")) = UPPER(?) AND "ParentCategory" IS NULL AND "Oid" <> ?""";
+                var segArgs = effectiveParentOid != null
+                    ? new object?[] { effectiveSegment, effectiveParentOid, oid }
+                    : new object?[] { effectiveSegment, oid };
+                var segRows = FirebirdDb.ExecuteQuery(conn, segCheckSql, segArgs);
+                if (FirebirdDb.CountResult(segRows) > 0)
+                    return $"Error: another category with path segment '{effectiveSegment}' already exists under the same parent (would create a duplicate category path).";
+            }
 
             // A rename, short-name change, or move changes the path of every descendant too.
-            var changesPath = new_name != null || new_short_name != null || clearParent
-                || new_parent != null || !string.IsNullOrWhiteSpace(new_parent_oid);
-            if (changesPath)
+            // Values this update leaves alone keep their stored length, trailing spaces included.
+            if (nameChanges || shortChanges || parentChanges)
             {
-                // The update writes name and short name back, so the new segment is exactly
-                // these values; trailing spaces read away are not written again.
+                var nameLength = new_name?.Length ?? Convert.ToInt32(catRow["NAME_LEN"]);
+                int? shortLength = new_short_name == "CLEAR" ? null
+                    : new_short_name != null ? new_short_name.Length
+                    : catRow["SHORT_LEN"] is null ? null : Convert.ToInt32(catRow["SHORT_LEN"]);
                 var longestPath = LongestPathAfterChange(
-                    allCats, oid, effectiveParentOid, effectiveName, effectiveSN);
+                    allCats, oid, effectiveParentOid, shortLength ?? nameLength);
                 if (longestPath > SqlQueries.CategoryPathMaxLength)
                     return CategoryPathLengthError(
                         "the longest resulting category path (this category or a subcategory)", longestPath);
@@ -682,17 +715,19 @@ public static class CategoryTools
                         ? QueryHelpers.VersionConflict("category", expected_version.Value, "get_category_details")
                         : "Error: category no longer exists.";
 
-                FirebirdDb.ExecuteNonQuery(conn, txn, """
-                    UPDATE "Category"
-                    SET "Name"           = ?,
-                        "ShortName"      = ?,
-                        "ParentCategory" = ?
-                    WHERE "Oid" = ?
-                    """,
-                    effectiveName,
-                    (object?)effectiveSN       ?? DBNull.Value,
-                    (object?)effectiveParentOid ?? DBNull.Value,
-                    oid);
+                // Only changed columns are written, so a stored name or short name stays
+                // verbatim, trailing spaces included, unless this update replaces it.
+                var sets = new List<string>();
+                var args = new List<object?>();
+                if (nameChanges)   { sets.Add("\"Name\" = ?");           args.Add(new_name); }
+                if (shortChanges)  { sets.Add("\"ShortName\" = ?");      args.Add((object?)effectiveSN ?? DBNull.Value); }
+                if (parentChanges) { sets.Add("\"ParentCategory\" = ?"); args.Add((object?)effectiveParentOid ?? DBNull.Value); }
+                if (sets.Count > 0)
+                {
+                    args.Add(oid);
+                    FirebirdDb.ExecuteNonQuery(conn, txn,
+                        $"UPDATE \"Category\" SET {string.Join(", ", sets)} WHERE \"Oid\" = ?", args.ToArray());
+                }
 
                 QueryHelpers.SetCEntityField(conn, txn, oid, "Purpose",     purpose);
                 QueryHelpers.SetCEntityField(conn, txn, oid, "Note",        note);
@@ -788,10 +823,7 @@ public static class CategoryTools
 
             // Load all categories to resolve parent and check uniqueness
             var allCats = LoadCatTree(conn);
-            var byFullName = allCats.ToDictionary(
-                r => r.Str("CAT_FULLNAME"),
-                r => r,
-                StringComparer.OrdinalIgnoreCase);
+            var byFullName = allCats.ToLookup(r => r.Str("CAT_FULLNAME"), StringComparer.OrdinalIgnoreCase);
 
             // Resolve parent category
             string? parentOid      = null;
@@ -799,8 +831,14 @@ public static class CategoryTools
             if (!string.IsNullOrWhiteSpace(parent))
             {
                 parent = QueryHelpers.NormalizePath(parent);
-                if (!byFullName.TryGetValue(parent, out var parentRow))
+                var parentRows = byFullName[parent].ToList();
+                if (parentRows.Count == 0)
                     return $"Error: parent category '{parent}' not found. Call list_categories to see available categories.";
+                if (parentRows.Count > 1)
+                    return $"Error: parent category path '{parent}' is ambiguous ({parentRows.Count} matches, OIDs: " +
+                           $"{string.Join(", ", parentRows.Select(r => r.Str("Oid")))}). Create the category without " +
+                           "a parent and move it there with update_category and new_parent_oid.";
+                var parentRow  = parentRows[0];
                 parentOid      = parentRow.Str("Oid");
                 parentFullName = parent;
             }
@@ -808,7 +846,7 @@ public static class CategoryTools
             // Compute new full name and check uniqueness
             var segment     = string.IsNullOrEmpty(short_name) ? name : short_name;
             var newFullName = parentFullName != null ? $"{parentFullName}/{segment}" : segment;
-            if (byFullName.ContainsKey(newFullName))
+            if (byFullName.Contains(newFullName))
                 return $"Error: a category with full name '{newFullName}' already exists.";
             var newPathLength = (parentOid == null ? 0 : StoredPathLength(allCats, parentOid) + 1) + segment.Length;
             if (newPathLength > SqlQueries.CategoryPathMaxLength)

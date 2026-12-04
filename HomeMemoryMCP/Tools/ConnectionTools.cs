@@ -8,6 +8,9 @@ namespace HomeMemory.MCP.Tools;
 [McpServerToolType]
 public static class ConnectionTools
 {
+    private const string EndpointHint =
+        "Give one of them a distinct name or short name with update_element and its oid, then retry.";
+
 
     [McpServerTool(Name = "get_lines", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
@@ -390,7 +393,8 @@ public static class ConnectionTools
         [Description("Intended use, when not self-evident from the name (optional). Only fill with information the user explicitly provided.")] string? purpose = null,
         [Description("Short temporary to-do during planning/construction (optional). For permanent technical info use description instead. Only fill with information the user explicitly provided.")] string? note = null,
         [Description("Permanent technical information (default for longer-lived info): material, specifications, installation details (optional). Only fill with information the user explicitly provided — do not generate or infer. Write distinct topics as separate paragraphs rather than one dense block of text.")] string? description = null,
-        [Description("User-facing information: operating instructions, maintenance schedule, troubleshooting tips (optional). Only fill with information the user explicitly provided. Write distinct topics as separate paragraphs rather than one dense block of text.")] string? user_manual = null)
+        [Description("User-facing information: operating instructions, maintenance schedule, troubleshooting tips (optional). Only fill with information the user explicitly provided. Write distinct topics as separate paragraphs rather than one dense block of text.")] string? user_manual = null,
+        [Description("Stable OID of the status from list_statuses (optional). Use it when a status name matches several statuses; a status name given as well must match it. Not combinable with status='CLEAR'.")] string? status_oid = null)
     {
         name        = Validate.NormalizeSingleline(name)?.Trim() ?? "";
         category    = category?.Trim()    ?? "";
@@ -425,10 +429,14 @@ public static class ConnectionTools
             using var conn = FirebirdDb.OpenConnection();
             var (_, _, byFullName) = QueryHelpers.LoadEtree(conn);
 
-            if (!QueryHelpers.TryResolveElementRow(byFullName, source, out var srcRow, out var sourceFullName))
-                return $"Error: source element '{source}' not found.";
-            if (!QueryHelpers.TryResolveElementRow(byFullName, destination, out var dstRow, out var destinationFullName))
-                return $"Error: destination element '{destination}' not found.";
+            var (srcRow, srcError) = QueryHelpers.ResolveElementPath(byFullName, source, "source element", EndpointHint);
+            if (srcError != null) return srcError;
+            if (srcRow == null) return $"Error: source element '{source}' not found.";
+            var (dstRow, dstError) = QueryHelpers.ResolveElementPath(byFullName, destination, "destination element", EndpointHint);
+            if (dstError != null) return dstError;
+            if (dstRow == null) return $"Error: destination element '{destination}' not found.";
+            var sourceFullName      = srcRow.Str("FULLNAME");
+            var destinationFullName = dstRow.Str("FULLNAME");
 
             var srcOid = srcRow.Str("Oid");
             var dstOid = dstRow.Str("Oid");
@@ -441,13 +449,9 @@ public static class ConnectionTools
             var combError = QueryHelpers.CheckConnectionCombinationUniqueness(conn, name, categoryOid, srcOid, dstOid);
             if (combError != null) return combError;
 
-            string? statusOid = null;
-            if (!string.IsNullOrWhiteSpace(status))
-            {
-                statusOid = QueryHelpers.ResolveStatusOid(conn, status);
-                if (statusOid == null)
-                    return $"Error: status '{status}' not found. Call list_statuses for available statuses.";
-            }
+            var (statusOid, statusError) = QueryHelpers.ResolveStatusReference(
+                conn, string.IsNullOrWhiteSpace(status) ? null : status, status_oid);
+            if (statusError != null) return statusError;
 
             var hint = QueryHelpers.ConnectionSameSrcDstCategoryHint(conn, srcOid, dstOid, categoryOid);
             var nameAdvisory = QueryHelpers.ConnectionSameNameAdvisory(conn, name);
@@ -520,7 +524,8 @@ public static class ConnectionTools
         [Description("Permanent technical information (default for longer-lived info): material, specifications, installation details ('CLEAR' to remove). Write distinct topics as separate paragraphs rather than one dense block of text.")] string? description = null,
         [Description("User-facing information: operating instructions, maintenance schedule, troubleshooting tips ('CLEAR' to remove). Write distinct topics as separate paragraphs rather than one dense block of text.")] string? user_manual = null,
         [Description("Stable line OID. Optional when name is provided. When both are supplied, they must identify the same line.")] string? oid = null,
-        [Description("Version returned by get_line_details. When supplied, the update fails if the line changed meanwhile.")] int? expected_version = null)
+        [Description("Version returned by get_line_details. When supplied, the update fails if the line changed meanwhile.")] int? expected_version = null,
+        [Description("Stable OID of the status from list_statuses (optional). Use it when a status name matches several statuses; a status name given as well must match it. Not combinable with status='CLEAR'.")] string? status_oid = null)
     {
         name = name?.Trim() ?? "";
         var versionError = QueryHelpers.ValidateExpectedVersion(expected_version);
@@ -541,9 +546,9 @@ public static class ConnectionTools
 
         // source/destination only narrow the lookup; they are not updates. Require at least one real change.
         if (new_name == null && category == null && new_source == null && new_destination == null
-            && route == null && length == null && status == null && purpose == null
-            && note == null && description == null && user_manual == null)
-            return "Error: provide at least one of new_name, category, new_source, new_destination, route, length, status, purpose, note, description, user_manual.";
+            && route == null && length == null && status == null && string.IsNullOrWhiteSpace(status_oid)
+            && purpose == null && note == null && description == null && user_manual == null)
+            return "Error: provide at least one of new_name, category, new_source, new_destination, route, length, status, status_oid, purpose, note, description, user_manual.";
 
         route       = Validate.NormalizeMultiline(route);
         purpose     = Validate.NormalizeSingleline(purpose);
@@ -610,14 +615,16 @@ public static class ConnectionTools
             {
                 if (new_source != null)
                 {
-                    if (!QueryHelpers.TryResolveElementRow(byFullName, new_source, out var row, out _))
-                        return $"Error: new source element '{new_source}' not found.";
+                    var (row, error) = QueryHelpers.ResolveElementPath(byFullName, new_source, "new source element", EndpointHint);
+                    if (error != null) return error;
+                    if (row == null) return $"Error: new source element '{new_source}' not found.";
                     newSrcOid = row.Str("Oid");
                 }
                 if (new_destination != null)
                 {
-                    if (!QueryHelpers.TryResolveElementRow(byFullName, new_destination, out var row, out _))
-                        return $"Error: new destination element '{new_destination}' not found.";
+                    var (row, error) = QueryHelpers.ResolveElementPath(byFullName, new_destination, "new destination element", EndpointHint);
+                    if (error != null) return error;
+                    if (row == null) return $"Error: new destination element '{new_destination}' not found.";
                     newDstOid = row.Str("Oid");
                 }
             }
@@ -653,16 +660,12 @@ public static class ConnectionTools
             }
 
             string? statusOid = null;
-            bool updateStatus = false;
-            if (status != null)
+            bool updateStatus = status != null || !string.IsNullOrWhiteSpace(status_oid);
+            if (updateStatus && (status != "CLEAR" || !string.IsNullOrWhiteSpace(status_oid)))
             {
-                updateStatus = true;
-                if (status != "CLEAR")
-                {
-                    statusOid = QueryHelpers.ResolveStatusOid(conn, status.Trim());
-                    if (statusOid == null)
-                        return $"Error: status '{status}' not found. Call list_statuses for available statuses.";
-                }
+                var (resolvedStatusOid, statusError) = QueryHelpers.ResolveStatusReference(conn, status, status_oid);
+                if (statusError != null) return statusError;
+                statusOid = resolvedStatusOid;
             }
 
             var overwriteAdvisories = QueryHelpers.CollectOverwriteAdvisories(

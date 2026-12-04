@@ -1,5 +1,4 @@
-﻿using System.Diagnostics.CodeAnalysis;
-using HomeMemory.MCP.Db;
+﻿using HomeMemory.MCP.Db;
 
 namespace HomeMemory.MCP.Tools;
 
@@ -9,7 +8,7 @@ namespace HomeMemory.MCP.Tools;
 /// </summary>
 internal static class QueryHelpers
 {
-    internal static (List<Row> all, Dictionary<string, Row> byOid, Dictionary<string, Row> byFullName)
+    internal static (List<Row> all, Dictionary<string, Row> byOid, ElementPathIndex byFullName)
         LoadEtree(FbConnection conn)
     {
         var all = FirebirdDb.ExecuteQuery(conn,
@@ -26,19 +25,9 @@ internal static class QueryHelpers
             r => FirebirdDb.OidKey(r["Oid"]),
             r => r,
             StringComparer.OrdinalIgnoreCase);
-        var byFullName = all.ToDictionary(
-            r => r.Str("FULLNAME"),
-            r => r,
-            StringComparer.OrdinalIgnoreCase);
-        // Add long-name paths as fallback for when a model passes full name instead of short name
-        // (e.g. 'House/Ground Floor' instead of 'House/GF'). Only adds where not already present.
-        foreach (var row in all)
-        {
-            var longName = row.Str("LONGNAME");
-            if (!byFullName.ContainsKey(longName))
-                byFullName[longName] = row;
-        }
-        return (all, byOid, byFullName);
+        // Long-name paths are accepted as fallback for when a model passes the full name
+        // instead of the short name (e.g. 'House/Ground Floor' instead of 'House/GF').
+        return (all, byOid, new ElementPathIndex(all, byOid));
     }
 
     internal static string NormalizePath(string path)
@@ -226,56 +215,95 @@ internal static class QueryHelpers
         return i >= 0 ? (fullname[..(i + 1)], fullname[(i + 1)..]) : ("", fullname);
     }
 
-    internal static bool TryResolveElementRow(
-        Dictionary<string, Row> byFullName,
-        string path,
-        [NotNullWhen(true)] out Row? row,
-        out string canonicalFullName)
+    /// <summary>
+    /// True when the element <paramref name="ancestorOid"/> is <paramref name="row"/> itself or
+    /// on its parent chain. Walks <c>PartOfElement</c> over the rows of <see cref="LoadEtree"/>.
+    /// </summary>
+    internal static bool IsSelfOrAncestor(Dictionary<string, Row> byOid, string ancestorOid, Row row)
     {
-        row = null;
-        canonicalFullName = "";
-        if (string.IsNullOrWhiteSpace(path)) return false;
-        if (!byFullName.TryGetValue(NormalizePath(path), out row)) return false;
-        canonicalFullName = row.Str("FULLNAME");
-        return true;
+        var ancestorKey = FirebirdDb.OidKey(ancestorOid);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (Row? current = row; current != null;
+             current = byOid.GetValueOrDefault(FirebirdDb.OidKey(current["PartOfElement"])))
+        {
+            var currentKey = FirebirdDb.OidKey(current["Oid"]);
+            if (currentKey.Equals(ancestorKey, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!seen.Add(currentKey)) return false;
+        }
+        return false;
     }
 
+    /// <summary>
+    /// Resolves an element path: canonical paths first, long-name paths only when no canonical
+    /// path matches. Returns (null, null) when nothing matches, and an error naming the
+    /// candidates when the path matches several elements. <paramref name="resolveHint"/> says
+    /// how to proceed when the candidates share the same canonical path.
+    /// </summary>
+    internal static (Row? Row, string? Error) ResolveElementPath(
+        ElementPathIndex paths, string path, string role, string resolveHint)
+    {
+        path = NormalizePath(path);
+        var matches = paths.Matches(path);
+        return matches.Count switch
+        {
+            0 => (null, null),
+            1 => (matches[0], null),
+            _ => (null, AmbiguousElementPath(role, path, matches, resolveHint)),
+        };
+    }
+
+    private static string AmbiguousElementPath(string role, string path, IReadOnlyList<Row> matches, string resolveHint)
+    {
+        var candidates = string.Join(", ", matches.Select(r => $"'{r.Str("FULLNAME")}' (OID: {FirebirdDb.Str(r["Oid"])})"));
+        var distinctPaths = matches
+            .Select(r => r.Str("FULLNAME"))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count() == matches.Count;
+        var hint = distinctPaths ? "Use one of these full paths instead." : resolveHint;
+        return $"Error: {role} path '{path}' is ambiguous ({matches.Count} matches): {candidates}. {hint}";
+    }
+
+    /// <summary>
+    /// Resolves an element by OID or path. The OID is resolved first; a path given with it
+    /// must be one of that element's own paths. Without an OID, the path must select exactly
+    /// one element.
+    /// </summary>
     internal static (Row? row, string canonicalFullName, string? error) ResolveElementSelector(
         Dictionary<string, Row> byOid,
-        Dictionary<string, Row> byFullName,
+        ElementPathIndex byFullName,
         string? fullname,
-        string? oid)
+        string? oid,
+        string pathParameter = "fullname",
+        string oidParameter = "oid")
     {
         fullname = string.IsNullOrWhiteSpace(fullname) ? null : NormalizePath(fullname);
         oid = string.IsNullOrWhiteSpace(oid) ? null : oid.Trim();
         if (fullname == null && oid == null)
-            return (null, "", "Error: provide 'fullname' or 'oid'.");
+            return (null, "", $"Error: provide '{pathParameter}' or '{oidParameter}'.");
 
-        Row? pathRow = null;
-        if (fullname != null && !TryResolveElementRow(byFullName, fullname, out pathRow, out _))
-            return (null, "", $"Error: element '{fullname}' not found.");
-
-        Row? oidRow = null;
         if (oid != null)
         {
             if (!Guid.TryParse(oid, out var parsedOid))
-                return (null, "", "Error: 'oid' must be a valid GUID.");
-            if (!byOid.TryGetValue(FirebirdDb.OidKey(parsedOid), out oidRow))
+                return (null, "", $"Error: '{oidParameter}' must be a valid GUID.");
+            if (!byOid.TryGetValue(FirebirdDb.OidKey(parsedOid), out var oidRow))
                 return (null, "", $"Error: element OID '{parsedOid:D}' not found.");
+            if (fullname != null && !byFullName.IsPathOf(oidRow["Oid"], fullname))
+                return (null, "", byFullName.ContainsKey(fullname)
+                    ? $"Error: '{pathParameter}' and '{oidParameter}' identify different elements."
+                    : $"Error: element '{fullname}' not found.");
+            return (oidRow, oidRow.Str("FULLNAME"), null);
         }
 
-        if (pathRow != null && oidRow != null
-            && !FirebirdDb.OidKey(pathRow["Oid"]).Equals(
-                FirebirdDb.OidKey(oidRow["Oid"]), StringComparison.OrdinalIgnoreCase))
-            return (null, "", "Error: 'fullname' and 'oid' identify different elements.");
-
-        var row = oidRow ?? pathRow!;
-        return (row, row.Str("FULLNAME"), null);
+        var (pathRow, pathError) = ResolveElementPath(
+            byFullName, fullname!, "element", $"Pass '{oidParameter}' to select one.");
+        if (pathError != null) return (null, "", pathError);
+        if (pathRow == null) return (null, "", $"Error: element '{fullname}' not found.");
+        return (pathRow, pathRow.Str("FULLNAME"), null);
     }
 
     internal static (Row? row, string? error) ResolveConnectionSelector(
         FbConnection conn,
-        Dictionary<string, Row> elementsByFullName,
+        ElementPathIndex elementsByFullName,
         string? name,
         string? source,
         string? destination,
@@ -288,22 +316,6 @@ internal static class QueryHelpers
 
         if (name == null && oid == null)
             return (null, "Error: provide 'name' or 'oid'.");
-
-        string? sourceOid = null;
-        if (source != null)
-        {
-            if (!TryResolveElementRow(elementsByFullName, source, out var sourceRow, out _))
-                return (null, $"Error: source element '{source}' not found.");
-            sourceOid = sourceRow.Str("Oid");
-        }
-
-        string? destinationOid = null;
-        if (destination != null)
-        {
-            if (!TryResolveElementRow(elementsByFullName, destination, out var destinationRow, out _))
-                return (null, $"Error: destination element '{destination}' not found.");
-            destinationOid = destinationRow.Str("Oid");
-        }
 
         if (oid != null)
         {
@@ -321,14 +333,38 @@ internal static class QueryHelpers
             var oidRow = oidMatches[0];
             if (name != null && !oidRow.Str("Name").Equals(name, StringComparison.OrdinalIgnoreCase))
                 return (null, "Error: 'name' and 'oid' identify different lines.");
-            if (sourceOid != null && !FirebirdDb.OidKey(oidRow["Source"]).Equals(
-                    FirebirdDb.OidKey(sourceOid), StringComparison.OrdinalIgnoreCase))
-                return (null, "Error: 'source' does not match the line identified by 'oid'.");
-            if (destinationOid != null && !FirebirdDb.OidKey(oidRow["Destination"]).Equals(
-                    FirebirdDb.OidKey(destinationOid), StringComparison.OrdinalIgnoreCase))
-                return (null, "Error: 'destination' does not match the line identified by 'oid'.");
+            // The OID decides; source and destination only confirm it and may be any of the
+            // endpoint's own paths, even one that other elements share.
+            if (source != null && !elementsByFullName.IsPathOf(oidRow["Source"], source))
+                return (null, elementsByFullName.ContainsKey(source)
+                    ? "Error: 'source' does not match the line identified by 'oid'."
+                    : $"Error: source element '{source}' not found.");
+            if (destination != null && !elementsByFullName.IsPathOf(oidRow["Destination"], destination))
+                return (null, elementsByFullName.ContainsKey(destination)
+                    ? "Error: 'destination' does not match the line identified by 'oid'."
+                    : $"Error: destination element '{destination}' not found.");
 
             return (oidRow, null);
+        }
+
+        string? sourceOid = null;
+        if (source != null)
+        {
+            var (sourceRow, sourceError) = ResolveElementPath(
+                elementsByFullName, source, "source element", "Pass the line's 'oid' to select it.");
+            if (sourceError != null) return (null, sourceError);
+            if (sourceRow == null) return (null, $"Error: source element '{source}' not found.");
+            sourceOid = sourceRow.Str("Oid");
+        }
+
+        string? destinationOid = null;
+        if (destination != null)
+        {
+            var (destinationRow, destinationError) = ResolveElementPath(
+                elementsByFullName, destination, "destination element", "Pass the line's 'oid' to select it.");
+            if (destinationError != null) return (null, destinationError);
+            if (destinationRow == null) return (null, $"Error: destination element '{destination}' not found.");
+            destinationOid = destinationRow.Str("Oid");
         }
 
         var sql = """SELECT "Oid", "Name", "Source", "Destination" FROM "Connection" WHERE UPPER("Name") = UPPER(?)""";
@@ -422,47 +458,61 @@ internal static class QueryHelpers
     /// <summary>
     /// Resolves a category name or path to its OID.
     /// Returns (Oid, null) on success, (null, null) when not found,
-    /// or (null, errorMessage) when the name is ambiguous.
+    /// or (null, errorMessage) when the text matches several categories.
     /// Input with '/' is treated as a full category path (e.g. 'Electrical/Cable').
-    /// Input without '/' is matched by Name or ShortName; if multiple categories share
-    /// the same name the caller receives an error listing all full paths to disambiguate.
+    /// Input without '/' is matched by Name or ShortName. The ambiguity error lists every
+    /// candidate with its full path and OID; <paramref name="oidParameter"/> names the
+    /// parameter that selects one when the full paths cannot tell them apart.
     /// </summary>
-    internal static (string? Oid, string? Error) ResolveCategoryOid(FbConnection conn, string? category)
+    internal static (string? Oid, string? Error) ResolveCategoryOid(
+        FbConnection conn, string? category, string? oidParameter = null)
     {
         if (string.IsNullOrWhiteSpace(category)) return (null, null);
         var normalized = NormalizePath(category);
         // No stored path or name is longer; a longer parameter would fail as truncation.
         if (normalized.Length > SqlQueries.CategoryPathMaxLength) return (null, null);
 
-        if (normalized.Contains('/'))
-        {
-            // Contains slash → treat as full category path (e.g. 'Electrical/Cable')
-            var pathRows = FirebirdDb.ExecuteQuery(conn, $"""
-                {SqlQueries.CatCte}
-                SELECT "Oid" FROM CAT_TREE WHERE UPPER(CAT_FULLNAME) = UPPER(?)
-                """, normalized);
-            return pathRows.Count > 0 ? (pathRows[0].Str("Oid"), null) : (null, null);
-        }
-
-        // No slash → resolve by Name or ShortName; use CTE to get full paths for ambiguity report.
+        // With a slash the text is a full path; without, it is matched by Name or ShortName.
         // The explicit parameter type matters: Firebird would otherwise type the second
         // parameter like ShortName (50 characters) and reject any longer valid name.
-        var rows = FirebirdDb.ExecuteQuery(conn, $"""
-            {SqlQueries.CatCte}
-            SELECT "Oid", CAT_FULLNAME FROM CAT_TREE
-            WHERE UPPER("Name") = UPPER(CAST(? AS VARCHAR({SqlQueries.CategoryPathMaxLength})))
-               OR UPPER("ShortName") = UPPER(CAST(? AS VARCHAR({SqlQueries.CategoryPathMaxLength})))
-            """, normalized, normalized);
+        var rows = normalized.Contains('/')
+            ? FirebirdDb.ExecuteQuery(conn, $"""
+                {SqlQueries.CatCte}
+                SELECT "Oid", CAT_FULLNAME FROM CAT_TREE WHERE UPPER(CAT_FULLNAME) = UPPER(?)
+                """, normalized)
+            : FirebirdDb.ExecuteQuery(conn, $"""
+                {SqlQueries.CatCte}
+                SELECT "Oid", CAT_FULLNAME FROM CAT_TREE
+                WHERE UPPER("Name") = UPPER(CAST(? AS VARCHAR({SqlQueries.CategoryPathMaxLength})))
+                   OR UPPER("ShortName") = UPPER(CAST(? AS VARCHAR({SqlQueries.CategoryPathMaxLength})))
+                """, normalized, normalized);
 
-        if (rows.Count == 0) return (null, null);
-        if (rows.Count == 1) return (rows[0].Str("Oid"), null);
-
-        // Multiple matches — return an error listing all full paths
-        var paths = string.Join(", ", rows.Select(r => $"'{r.Str("CAT_FULLNAME")}'"));
-        return (null, $"Error: category '{category.Trim()}' is ambiguous ({rows.Count} matches). " +
-                      $"Use the full path instead: {paths}.");
+        return rows.Count switch
+        {
+            0 => (null, null),
+            1 => (rows[0].Str("Oid"), null),
+            _ => (null, AmbiguousCategory(category.Trim(), rows, oidParameter)),
+        };
     }
 
+    private static string AmbiguousCategory(string text, List<Row> rows, string? oidParameter)
+    {
+        var candidates = string.Join(", ", rows.Select(r => $"'{r.Str("CAT_FULLNAME")}' (OID: {r.Str("Oid")})"));
+        var distinctPaths = rows
+            .Select(r => r.Str("CAT_FULLNAME"))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count() == rows.Count;
+        var hint = distinctPaths ? "Use the full path instead."
+            : oidParameter != null ? $"Pass '{oidParameter}' to select one."
+            : "These categories share the same full path; give one a distinct name with update_category and its oid, then retry.";
+        return $"Error: category '{text}' is ambiguous ({rows.Count} matches): {candidates}. {hint}";
+    }
+
+    /// <summary>
+    /// Resolves a category by OID or by name or path. The OID is resolved first; a name or
+    /// path given with it must be one of that category's own lookup values (full path, name,
+    /// or short name). Without an OID, the text must select exactly one category.
+    /// </summary>
     internal static (string? Oid, string CanonicalFullName, string? Error) ResolveCategorySelector(
         FbConnection conn,
         string? category,
@@ -475,37 +525,38 @@ internal static class QueryHelpers
         if (category == null && oid == null)
             return (null, "", $"Error: provide '{categoryParameter}' or '{oidParameter}'.");
 
-        string? categoryOid = null;
-        if (category != null)
-        {
-            var (resolvedOid, categoryError) = ResolveCategoryOid(conn, category);
-            if (categoryError != null) return (null, "", categoryError);
-            if (resolvedOid == null)
-                return (null, "", $"Error: category '{category}' not found. Call list_categories to see available categories.");
-            categoryOid = resolvedOid;
-        }
-
-        string? oidValue = null;
+        string selectedOid;
         if (oid != null)
         {
             if (!Guid.TryParse(oid, out var parsedOid))
                 return (null, "", $"Error: '{oidParameter}' must be a valid GUID.");
-
-            oidValue = parsedOid.ToString("D");
+            selectedOid = parsedOid.ToString("D");
             var oidRows = FirebirdDb.ExecuteQuery(conn, $"""
                 {SqlQueries.CatCte}
-                SELECT "Oid" FROM CAT_TREE WHERE "Oid" = ?
-                """, oidValue);
+                SELECT "Oid", CAT_FULLNAME, "Name", "ShortName" FROM CAT_TREE WHERE "Oid" = ?
+                """, selectedOid);
             if (oidRows.Count == 0)
-                return (null, "", $"Error: category OID '{oidValue}' not found.");
+                return (null, "", $"Error: category OID '{selectedOid}' not found.");
+            var oidRow = oidRows[0];
+            if (category != null
+                && !string.Equals(oidRow.Str("CAT_FULLNAME"), category, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(oidRow.Str("Name"), category, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(oidRow.Str("ShortName"), category, StringComparison.OrdinalIgnoreCase))
+            {
+                var (matchOid, matchError) = ResolveCategoryOid(conn, category);
+                return (null, "", matchOid == null && matchError == null
+                    ? $"Error: category '{category}' not found. Call list_categories to see available categories."
+                    : $"Error: '{categoryParameter}' and '{oidParameter}' identify different categories.");
+            }
+            return (oidRow.Str("Oid"), oidRow.Str("CAT_FULLNAME"), null);
         }
 
-        if (categoryOid != null && oidValue != null
-            && !FirebirdDb.OidKey(categoryOid).Equals(
-                FirebirdDb.OidKey(oidValue), StringComparison.OrdinalIgnoreCase))
-            return (null, "", $"Error: '{categoryParameter}' and '{oidParameter}' identify different categories.");
+        var (resolvedOid, error) = ResolveCategoryOid(conn, category, oidParameter);
+        if (error != null) return (null, "", error);
+        if (resolvedOid == null)
+            return (null, "", $"Error: category '{category}' not found. Call list_categories to see available categories.");
+        selectedOid = resolvedOid;
 
-        var selectedOid = oidValue ?? categoryOid!;
         var canonicalRows = FirebirdDb.ExecuteQuery(conn, $"""
             {SqlQueries.CatCte}
             SELECT CAT_FULLNAME FROM CAT_TREE WHERE "Oid" = ?
@@ -580,12 +631,42 @@ internal static class QueryHelpers
         return (new CategoryResolution(oids, matched[0].Str("Name")), null);
     }
 
-    internal static string? ResolveStatusOid(FbConnection conn, string? status)
+    /// <summary>
+    /// Resolves a status reference given by name, by <c>status_oid</c>, or by both. The OID is
+    /// resolved first; a name given with it must be that status's name. A name alone must match
+    /// exactly one status, otherwise the error names the candidates with their OIDs.
+    /// Returns (null, null) when neither is given.
+    /// </summary>
+    internal static (string? Oid, string? Error) ResolveStatusReference(
+        FbConnection conn, string? status, string? statusOid)
     {
-        if (string.IsNullOrWhiteSpace(status)) return null;
+        status = status?.Trim();
+        statusOid = string.IsNullOrWhiteSpace(statusOid) ? null : statusOid.Trim();
+
+        if (statusOid != null)
+        {
+            if (status == "CLEAR")
+                return (null, "Error: status='CLEAR' cannot be combined with 'status_oid'. Pass only one of them.");
+            if (!Guid.TryParse(statusOid, out var parsedOid))
+                return (null, "Error: 'status_oid' must be a valid GUID.");
+            var oidRows = FirebirdDb.ExecuteQuery(conn,
+                """SELECT "Oid", "Name" FROM "Status" WHERE "Oid" = ?""", parsedOid.ToString("D"));
+            if (oidRows.Count == 0)
+                return (null, $"Error: status OID '{parsedOid:D}' not found. Call list_statuses for available statuses.");
+            if (status != null && !string.Equals(oidRows[0].Str("Name"), status, StringComparison.OrdinalIgnoreCase))
+                return (null, "Error: 'status' and 'status_oid' identify different statuses.");
+            return (oidRows[0].Str("Oid"), null);
+        }
+
+        if (status == null) return (null, null);
         var rows = FirebirdDb.ExecuteQuery(conn,
-            """SELECT "Oid" FROM "Status" WHERE UPPER("Name") = UPPER(?)""", status.Trim());
-        return rows.Count > 0 ? rows[0].Str("Oid") : null;
+            """SELECT "Oid" FROM "Status" WHERE UPPER("Name") = UPPER(?)""", status);
+        if (rows.Count == 0)
+            return (null, $"Error: status '{status}' not found. Call list_statuses for available statuses.");
+        if (rows.Count > 1)
+            return (null, $"Error: status '{status}' is ambiguous ({rows.Count} matches, OIDs: " +
+                          $"{string.Join(", ", rows.Select(r => r.Str("Oid")))}). Pass 'status_oid' to select one.");
+        return (rows[0].Str("Oid"), null);
     }
 
     /// <summary>
