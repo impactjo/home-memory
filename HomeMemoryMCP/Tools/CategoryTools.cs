@@ -16,6 +16,7 @@ public static class CategoryTools
             {SqlQueries.CatCte}
             SELECT ct."Oid", ct.CAT_FULLNAME, ct."Name", ct."ShortName",
                    ct.CAT_DEPTH, ct."IsAreaCategory", ct."ParentCategory",
+                   CHAR_LENGTH(ct.CAT_FULLNAME) AS PATH_LEN,
                    COUNT(e."Oid")    AS ELEM_COUNT,
                    COUNT(conn."Oid") AS CONN_COUNT,
                    COUNT(pt."Oid")   AS PT_COUNT,
@@ -37,13 +38,14 @@ public static class CategoryTools
 
     /// <summary>
     /// Length of the longest category path after renaming or moving <paramref name="oid"/>:
-    /// its own new path plus the unchanged suffix of its deepest descendant. Uses the path
-    /// segment rule of <see cref="SqlQueries.CatCteBody"/> (trimmed short name, else name).
+    /// its own new path plus the unchanged suffix of its deepest descendant. The new segment
+    /// follows the rule of <see cref="SqlQueries.CatCteBody"/> (trimmed short name, else name).
+    /// Stored paths are measured by their PATH_LEN column, not by the path text, because
+    /// reading drops trailing spaces that the tree query keeps.
     /// </summary>
     private static int LongestPathAfterChange(
         List<Row> allCats,
         string oid,
-        string currentPath,
         string? newParentOid,
         string newName,
         string? newShortName)
@@ -51,13 +53,8 @@ public static class CategoryTools
         var segment = string.IsNullOrWhiteSpace(newShortName) ? newName : newShortName.Trim();
         var newPathLength = segment.Length;
         if (newParentOid != null)
-        {
-            var parentKey = FirebirdDb.OidKey(newParentOid);
-            var parentPath = allCats
-                .First(r => FirebirdDb.OidKey(r["Oid"]).Equals(parentKey, StringComparison.OrdinalIgnoreCase))
-                .Str("CAT_FULLNAME");
-            newPathLength += parentPath.Length + 1;
-        }
+            newPathLength += StoredPathLength(allCats, newParentOid) + 1;
+        var currentPathLength = StoredPathLength(allCats, oid);
 
         var childrenByParent = allCats.ToLookup(
             r => FirebirdDb.OidKey(r["ParentCategory"]),
@@ -68,11 +65,19 @@ public static class CategoryTools
         {
             foreach (var child in childrenByParent[pending.Pop()])
             {
-                deepestSuffix = Math.Max(deepestSuffix, child.Str("CAT_FULLNAME").Length - currentPath.Length);
+                deepestSuffix = Math.Max(deepestSuffix, Convert.ToInt32(child["PATH_LEN"]) - currentPathLength);
                 pending.Push(FirebirdDb.OidKey(child["Oid"]));
             }
         }
         return newPathLength + deepestSuffix;
+    }
+
+    private static int StoredPathLength(List<Row> allCats, string oid)
+    {
+        var key = FirebirdDb.OidKey(oid);
+        return Convert.ToInt32(allCats
+            .First(r => FirebirdDb.OidKey(r["Oid"]).Equals(key, StringComparison.OrdinalIgnoreCase))
+            ["PATH_LEN"]);
     }
 
     private static string CategoryPathLengthError(string subject, int length) =>
@@ -656,8 +661,10 @@ public static class CategoryTools
                 || new_parent != null || !string.IsNullOrWhiteSpace(new_parent_oid);
             if (changesPath)
             {
+                // The update writes name and short name back, so the new segment is exactly
+                // these values; trailing spaces read away are not written again.
                 var longestPath = LongestPathAfterChange(
-                    allCats, oid, canonicalCategory, effectiveParentOid, effectiveName, effectiveSN);
+                    allCats, oid, effectiveParentOid, effectiveName, effectiveSN);
                 if (longestPath > SqlQueries.CategoryPathMaxLength)
                     return CategoryPathLengthError(
                         "the longest resulting category path (this category or a subcategory)", longestPath);
@@ -803,8 +810,9 @@ public static class CategoryTools
             var newFullName = parentFullName != null ? $"{parentFullName}/{segment}" : segment;
             if (byFullName.ContainsKey(newFullName))
                 return $"Error: a category with full name '{newFullName}' already exists.";
-            if (newFullName.Length > SqlQueries.CategoryPathMaxLength)
-                return CategoryPathLengthError("the resulting category path", newFullName.Length);
+            var newPathLength = (parentOid == null ? 0 : StoredPathLength(allCats, parentOid) + 1) + segment.Length;
+            if (newPathLength > SqlQueries.CategoryPathMaxLength)
+                return CategoryPathLengthError("the resulting category path", newPathLength);
 
             // Check name uniqueness within the parent category.
             var nameCheckSql = parentOid != null
