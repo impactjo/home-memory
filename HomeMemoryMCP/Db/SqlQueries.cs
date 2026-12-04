@@ -7,6 +7,23 @@
 /// </summary>
 public static class SqlQueries
 {
+    /// <summary>
+    /// Width of FULLNAME and LONGNAME in <see cref="EtreeCteBody"/>. A longer path makes the
+    /// CTE fail for every query over the element tree, so element writes must stay within it.
+    /// The write checks prevent new overlong paths; a database that already holds one still
+    /// fails on read and needs a separate repair. Keep in sync with the VARCHAR lengths below.
+    /// </summary>
+    internal const int ElementPathMaxLength = 2000;
+
+    /// <summary>Width of SORTPATH in <see cref="EtreeCteBody"/>.</summary>
+    internal const int ElementSortPathMaxLength = 4000;
+
+    /// <summary>
+    /// SORTPATH puts the zero-padded sort index in front of every path segment, so it is
+    /// always FULLNAME plus this many characters per level.
+    /// </summary>
+    internal const int ElementSortKeyLength = 10;
+
     /// <summary>CTE body without the WITH RECURSIVE wrapper — for composing multiple CTEs.</summary>
     public const string EtreeCteBody = """
 
@@ -51,6 +68,7 @@ public static class SqlQueries
     /// <summary>
     /// Width of CAT_FULLNAME in <see cref="CatCteBody"/>. A longer path makes the CTE fail
     /// for every query over the category tree, so category writes must stay within it.
+    /// As with elements, a database that already holds a longer path still fails on read.
     /// Keep in sync with the VARCHAR length below.
     /// </summary>
     internal const int CategoryPathMaxLength = 2000;

@@ -13,7 +13,15 @@ internal static class QueryHelpers
         LoadEtree(FbConnection conn)
     {
         var all = FirebirdDb.ExecuteQuery(conn,
-            $"{SqlQueries.EtreeCte} SELECT \"Oid\", FULLNAME, LONGNAME FROM ETREE");
+            $"""
+            {SqlQueries.EtreeCte}
+            SELECT "Oid", FULLNAME, LONGNAME, "PartOfElement", DEPTH,
+                   CHAR_LENGTH(FULLNAME) AS FULLNAME_LEN,
+                   CHAR_LENGTH(LONGNAME) AS LONGNAME_LEN,
+                   CHAR_LENGTH("Name") AS NAME_LEN,
+                   CHAR_LENGTH(NULLIF(TRIM("ShortName"), '')) AS SHORT_LEN
+            FROM ETREE
+            """);
         var byOid = all.ToDictionary(
             r => FirebirdDb.OidKey(r["Oid"]),
             r => r,
@@ -35,6 +43,75 @@ internal static class QueryHelpers
 
     internal static string NormalizePath(string path)
         => path.Trim().TrimEnd('/');
+
+    /// <summary>
+    /// Checks the three path widths of <see cref="SqlQueries.EtreeCteBody"/> after a write that
+    /// places an element under <paramref name="parent"/> (null for top level) with a path
+    /// segment of <paramref name="segmentLength"/> and a name of <paramref name="nameLength"/>
+    /// characters. For a rename or move, pass its OID in <paramref name="changedOid"/>: every
+    /// descendant shifts by the same amounts and is checked too. <paramref name="all"/> and
+    /// <paramref name="parent"/> come from <see cref="LoadEtree"/>. Stored lengths are taken
+    /// from its *_LEN columns, not from the path text, because reading drops trailing spaces
+    /// that the tree query keeps. Returns an error message, or null when every path fits.
+    /// </summary>
+    internal static string? ElementPathLengthError(
+        List<Row> all, string? changedOid, Row? parent, int segmentLength, int nameLength)
+    {
+        var fullLength = (parent == null ? 0 : Convert.ToInt32(parent["FULLNAME_LEN"]) + 1) + segmentLength;
+        var longLength = (parent == null ? 0 : Convert.ToInt32(parent["LONGNAME_LEN"]) + 1) + nameLength;
+        var depth = parent == null ? 0 : Convert.ToInt32(parent["DEPTH"]) + 1;
+        var maxFull = fullLength;
+        var maxLong = longLength;
+        var maxSort = SortPathLength(fullLength, depth);
+
+        if (changedOid != null)
+        {
+            var key = FirebirdDb.OidKey(changedOid);
+            var self = all.First(r => FirebirdDb.OidKey(r["Oid"]).Equals(key, StringComparison.OrdinalIgnoreCase));
+            var fullShift = fullLength - Convert.ToInt32(self["FULLNAME_LEN"]);
+            var longShift = longLength - Convert.ToInt32(self["LONGNAME_LEN"]);
+            var depthShift = depth - Convert.ToInt32(self["DEPTH"]);
+
+            var childrenByParent = all.ToLookup(
+                r => FirebirdDb.OidKey(r["PartOfElement"]),
+                StringComparer.OrdinalIgnoreCase);
+            var pending = new Stack<string>([key]);
+            while (pending.Count > 0)
+            {
+                foreach (var child in childrenByParent[pending.Pop()])
+                {
+                    var childFull = Convert.ToInt32(child["FULLNAME_LEN"]) + fullShift;
+                    maxFull = Math.Max(maxFull, childFull);
+                    maxLong = Math.Max(maxLong, Convert.ToInt32(child["LONGNAME_LEN"]) + longShift);
+                    maxSort = Math.Max(maxSort,
+                        SortPathLength(childFull, Convert.ToInt32(child["DEPTH"]) + depthShift));
+                    pending.Push(FirebirdDb.OidKey(child["Oid"]));
+                }
+            }
+        }
+
+        var subject = changedOid == null ? "the resulting element" : "the resulting element or sub-element";
+        if (maxFull > SqlQueries.ElementPathMaxLength)
+            return $"Error: {subject} path exceeds maximum length of {SqlQueries.ElementPathMaxLength} characters " +
+                   $"(got {maxFull}). Use shorter names or short names, or a less deeply nested parent.";
+        if (maxLong > SqlQueries.ElementPathMaxLength)
+            return $"Error: {subject} long-name path (built from names, ignoring short names) exceeds maximum length " +
+                   $"of {SqlQueries.ElementPathMaxLength} characters (got {maxLong}). Use shorter names or a less deeply nested parent.";
+        if (maxSort > SqlQueries.ElementSortPathMaxLength)
+            return $"Error: the element tree would become too deep: the internal sort path of {subject} exceeds maximum length " +
+                   $"of {SqlQueries.ElementSortPathMaxLength} characters (got {maxSort}). Use fewer nesting levels.";
+        return null;
+    }
+
+    private static int SortPathLength(int fullLength, int depth) =>
+        fullLength + SqlQueries.ElementSortKeyLength * (depth + 1);
+
+    /// <summary>Stored length of the trimmed short name of a <see cref="LoadEtree"/> row, null when it has none.</summary>
+    internal static int? StoredShortNameLength(Row row) =>
+        row["SHORT_LEN"] is null ? null : Convert.ToInt32(row["SHORT_LEN"]);
+
+    /// <summary>Stored length of the name of a <see cref="LoadEtree"/> row.</summary>
+    internal static int StoredNameLength(Row row) => Convert.ToInt32(row["NAME_LEN"]);
 
     /// <summary>
     /// Applies a CLEAR-aware text update to a single CEntity column inside an open transaction.

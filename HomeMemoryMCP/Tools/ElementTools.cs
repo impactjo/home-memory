@@ -256,13 +256,14 @@ public static class ElementTools
         {
             using var writeScope = FirebirdDb.AcquireWriteLock();
             using var conn = FirebirdDb.OpenConnection();
-            var (_, _, byFullName) = QueryHelpers.LoadEtree(conn);
+            var (allElements, _, byFullName) = QueryHelpers.LoadEtree(conn);
 
             string? parentOid = null;
             string? parentFullName = null;
+            Row? parentRow = null;
             if (!string.IsNullOrWhiteSpace(parent))
             {
-                if (!QueryHelpers.TryResolveElementRow(byFullName, parent, out var parentRow, out var canonicalParent))
+                if (!QueryHelpers.TryResolveElementRow(byFullName, parent, out parentRow, out var canonicalParent))
                     return $"Error: parent element '{parent}' not found.";
                 parentOid      = parentRow.Str("Oid");
                 parentFullName = canonicalParent;
@@ -280,6 +281,11 @@ public static class ElementTools
             var newFullName = parentFullName != null ? $"{parentFullName}/{segment}" : segment;
             if (byFullName.ContainsKey(newFullName))
                 return $"Error: an element with full name '{newFullName}' already exists.";
+
+            var pathLengthError = QueryHelpers.ElementPathLengthError(
+                allElements, changedOid: null, parentRow,
+                segmentLength: segment.Length, nameLength: name.Length);
+            if (pathLengthError != null) return pathLengthError;
 
             var siblingError = QueryHelpers.CheckSiblingUniqueness(conn, name, short_name, parentOid);
             if (siblingError != null) return siblingError;
@@ -399,7 +405,7 @@ public static class ElementTools
         {
             using var writeScope = FirebirdDb.AcquireWriteLock();
             using var conn = FirebirdDb.OpenConnection();
-            var (_, byOid, byFullName) = QueryHelpers.LoadEtree(conn);
+            var (allElements, byOid, byFullName) = QueryHelpers.LoadEtree(conn);
             var resolution = QueryHelpers.ResolveElementSelector(byOid, byFullName, fullname, oid);
             if (resolution.error != null) return resolution.error;
             var targetRow = resolution.row!;
@@ -461,6 +467,21 @@ public static class ElementTools
                     : null;
                 var siblingError = QueryHelpers.CheckSiblingUniqueness(conn, newName, newShortName, parentOid, targetOid);
                 if (siblingError != null) return siblingError;
+
+                // A new name lengthens the long-name path of every descendant even when an
+                // unchanged short name keeps the visible path as it is. Values left unchanged
+                // keep their stored length, trailing spaces included.
+                var newNameLength = name?.Length ?? QueryHelpers.StoredNameLength(targetRow);
+                int? newShortNameLength = short_name == "CLEAR" ? null
+                    : short_name != null ? short_name.Length
+                    : QueryHelpers.StoredShortNameLength(targetRow);
+                var currentParentRow = targetRow["PartOfElement"] is null
+                    ? null
+                    : byOid[FirebirdDb.OidKey(targetRow["PartOfElement"])];
+                var pathLengthError = QueryHelpers.ElementPathLengthError(
+                    allElements, changedOid: targetOid, currentParentRow,
+                    segmentLength: newShortNameLength ?? newNameLength, nameLength: newNameLength);
+                if (pathLengthError != null) return pathLengthError;
             }
 
             string? categoryOid = null;
@@ -663,7 +684,7 @@ public static class ElementTools
         {
             using var writeScope = FirebirdDb.AcquireWriteLock();
             using var conn = FirebirdDb.OpenConnection();
-            var (_, byOid, byFullName) = QueryHelpers.LoadEtree(conn);
+            var (allElements, byOid, byFullName) = QueryHelpers.LoadEtree(conn);
             var resolution = QueryHelpers.ResolveElementSelector(byOid, byFullName, fullname, oid);
             if (resolution.error != null) return resolution.error;
             var targetRow = resolution.row!;
@@ -673,6 +694,7 @@ public static class ElementTools
 
             string? newParentOid      = null;
             string? newParentFullName = null;
+            Row? newParentRow         = null;
             if (!string.IsNullOrEmpty(new_parent) || !string.IsNullOrWhiteSpace(new_parent_oid))
             {
                 var parentResolution = QueryHelpers.ResolveElementSelector(
@@ -684,6 +706,7 @@ public static class ElementTools
 
                 newParentOid      = parentRow.Str("Oid");
                 newParentFullName = parentResolution.canonicalFullName;
+                newParentRow      = parentRow;
 
                 var elementPrefix = fullname.TrimEnd('/') + "/";
                 if (new_parent.StartsWith(elementPrefix, StringComparison.OrdinalIgnoreCase) ||
@@ -718,6 +741,13 @@ public static class ElementTools
 
             var siblingError = QueryHelpers.CheckSiblingUniqueness(conn, elemName, elemShortName, newParentOid, targetOid);
             if (siblingError != null) return siblingError;
+
+            var storedNameLength = QueryHelpers.StoredNameLength(targetRow);
+            var pathLengthError = QueryHelpers.ElementPathLengthError(
+                allElements, changedOid: targetOid, newParentRow,
+                segmentLength: QueryHelpers.StoredShortNameLength(targetRow) ?? storedNameLength,
+                nameLength: storedNameLength);
+            if (pathLengthError != null) return pathLengthError;
 
             var statusRows = FirebirdDb.ExecuteQuery(conn,
                 """SELECT "Status" FROM "CEntity" WHERE "Oid" = ?""", targetOid);
