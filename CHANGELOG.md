@@ -2,6 +2,52 @@
 
 Notable changes per release. Download builds from the [releases page](https://github.com/impactjo/home-memory/releases).
 
+## v0.7.0: Unambiguous record selection and path limits (2026-12-05)
+
+### Behavior changes
+
+Write calls no longer use the first match when a name or path fits more than one
+record.
+
+- If an element path, category, or status in a write call matches several
+  records, the call stops with an error that lists the candidates with their OIDs
+  and says how to select one. Element and category candidates also show their
+  full paths. An element's full path still takes precedence over an identical
+  path built from long names, so the call only stops when the selection remains
+  ambiguous after that.
+- If a call passes an OID together with a name or path for the same record, the
+  OID selects the record, even when the name or path alone is ambiguous. The name
+  or path must identify the same record; a mismatch is reported.
+- `update_category` writes the name and short name only when they are passed. A
+  change to another field, such as the note, is no longer blocked by a sibling
+  category with the same name.
+
+### New
+
+- `create_element`, `update_element`, `create_line`, and `update_line` accept
+  `status_oid`, so a status can be selected by its stable ID.
+
+### Fixes
+
+- `null` values for optional arguments are treated like omitted arguments.
+  Previously `find_element`, `get_lines`, `get_structure_overview`, and
+  `get_recent_changes` failed with a generic error when an optional argument was
+  `null`. To clear a field, pass `CLEAR` as before.
+- If two elements shared a full path, element and line tools that resolve element
+  paths failed with an internal error. Now only calls that address the shared path
+  stop, with the list of candidates.
+- `move_element` follows parent IDs to reject a move into the element itself or
+  one of its descendants, instead of comparing path text.
+- Category paths between 501 and 2000 characters no longer break category
+  queries. `create_category` and `update_category` reject changes that would make
+  a category path, or the path of one of its descendants, longer than 2000
+  characters.
+- Looking up a category by a name longer than 50 characters no longer fails.
+- `create_element`, `update_element`, and `move_element` reject changes that would
+  make an element path, or the path of one of its descendants, longer than the
+  element tree queries support. A database that already contains such a path
+  still fails when the tree is read.
+
 ## v0.6.0: Line tools, documentation skill and data integrity fixes (2026-10-24)
 
 ### Breaking changes
